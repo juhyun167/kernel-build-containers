@@ -224,7 +224,6 @@ func dockerStop(containerID string) {
 func generateConfigFragment(
 	kconfigOptions map[string]struct{},
 	kconfigDisable map[string]struct{},
-	kconfigSet map[string]struct{},
 ) string {
 	var lines []string
 
@@ -238,13 +237,6 @@ func generateConfigFragment(
 		lines = append(lines, fmt.Sprintf("# %s is not set", option))
 	}
 
-	// Set options to custom values (CONFIG_FOO=value or CONFIG_FOO="string")
-	for option := range kconfigSet {
-		if strings.Contains(option, "=") {
-			lines = append(lines, option)
-		}
-	}
-
 	return strings.Join(lines, "\n")
 }
 
@@ -253,8 +245,6 @@ func buildKernel(
 	containerID string,
 	kconfigOptions map[string]struct{},
 	kconfigDisable map[string]struct{},
-	kconfigSet map[string]struct{},
-	noInline bool,
 	configFile string,
 	makeClean bool,
 	isArm64 bool,
@@ -276,55 +266,57 @@ func buildKernel(
 	if makeClean {
 		printInfo("Executing make mrproper")
 		dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make mrproper", user, archFlags))
-	}
 
-	// Configure the kernel using merge_config.sh to properly resolve dependencies
-	hasKconfigOptions := len(kconfigOptions) > 0 || len(kconfigDisable) > 0 || len(kconfigSet) > 0
+		// Configure the kernel using merge_config.sh to properly resolve dependencies
+		hasKconfigOptions := len(kconfigOptions) > 0 || len(kconfigDisable) > 0
 
-	if hasKconfigOptions {
-		// Generate config fragment
-		fragment := generateConfigFragment(kconfigOptions, kconfigDisable, kconfigSet)
-		fragmentPath := fmt.Sprintf("/home/%s/src/fragment.config", user)
+		if hasKconfigOptions {
+			// Generate config fragment
+			fragment := generateConfigFragment(kconfigOptions, kconfigDisable)
+			fragmentPath := fmt.Sprintf("/home/%s/src/fragment.config", user)
 
-		// Write fragment to container
-		printInfo("Creating Kconfig fragment file")
-		printInfo(fmt.Sprintf("Fragment contents:\n%s", fragment))
-		dockerExec(containerID, fmt.Sprintf("cat > %s << 'EOF'\n%s\nEOF", fragmentPath, fragment))
+			// Write fragment to container
+			printInfo("Creating Kconfig fragment file")
+			printInfo(fmt.Sprintf("Fragment contents:\n%s", fragment))
+			dockerExec(containerID, fmt.Sprintf("cat > %s << 'EOF'\n%s\nEOF", fragmentPath, fragment))
 
-		// Use merge_config.sh to merge base config with fragment
-		var baseConfig string
-		if configFile != "" {
-			configFilePath, _ := filepath.Abs(configFile)
-			printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
-			baseConfigPath := fmt.Sprintf("/home/%s/src/base.config", user)
-			dockerCp(configFilePath, containerID, baseConfigPath)
-			baseConfig = baseConfigPath
+			// Use merge_config.sh to merge base config with fragment
+			var baseConfig string
+			if configFile != "" {
+				configFilePath, _ := filepath.Abs(configFile)
+				printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
+				baseConfigPath := fmt.Sprintf("/home/%s/src/base.config", user)
+				dockerCp(configFilePath, containerID, baseConfigPath)
+				baseConfig = baseConfigPath
+			} else {
+				baseConfig = defconfigPath
+			}
+
+			printInfo("Running merge_config.sh to merge configs and resolve dependencies")
+			mergeCmd := fmt.Sprintf("cd /home/%s/src && %s ./scripts/kconfig/merge_config.sh %s %s",
+				user, archEnv, baseConfig, fragmentPath)
+			dockerExec(containerID, mergeCmd)
+
+			// Clean up temporary files
+			dockerExec(containerID, fmt.Sprintf("rm -f %s", fragmentPath))
+			if configFile != "" {
+				dockerExec(containerID, fmt.Sprintf("rm -f /home/%s/src/base.config", user))
+			}
 		} else {
-			baseConfig = defconfigPath
-		}
-
-		printInfo("Running merge_config.sh to merge configs and resolve dependencies")
-		mergeCmd := fmt.Sprintf("cd /home/%s/src && %s ./scripts/kconfig/merge_config.sh %s %s",
-			user, archEnv, baseConfig, fragmentPath)
-		dockerExec(containerID, mergeCmd)
-
-		// Clean up temporary files
-		dockerExec(containerID, fmt.Sprintf("rm -f %s", fragmentPath))
-		if configFile != "" {
-			dockerExec(containerID, fmt.Sprintf("rm -f /home/%s/src/base.config", user))
+			// No custom options, just use defconfig or provided config
+			if configFile != "" {
+				configFilePath, _ := filepath.Abs(configFile)
+				printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
+				dockerCp(configFilePath, containerID, fmt.Sprintf("/home/%s/src/.config", user))
+				printInfo("Running make olddefconfig")
+				dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags))
+			} else {
+				printInfo("Executing make defconfig")
+				dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make defconfig", user, archFlags))
+			}
 		}
 	} else {
-		// No custom options, just use defconfig or provided config
-		if configFile != "" {
-			configFilePath, _ := filepath.Abs(configFile)
-			printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
-			dockerCp(configFilePath, containerID, fmt.Sprintf("/home/%s/src/.config", user))
-			printInfo("Running make olddefconfig")
-			dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags))
-		} else {
-			printInfo("Executing make defconfig")
-			dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make defconfig", user, archFlags))
-		}
+		printInfo("Skipping clean and config steps; previous .config will be used")
 	}
 
 
@@ -348,12 +340,7 @@ func buildKernel(
 	// Kconfig dependency resolution keeps re-enabling STACK_VALIDATION, so we bypass it
 	// at the Makefile level using SKIP_STACK_VALIDATION=1.
 	skipObjtool := "SKIP_STACK_VALIDATION=1"
-	kflags := ""
-	if noInline {
-		kflags = fmt.Sprintf(`KCFLAGS="%s -fno-inline-functions -fno-inline-small-functions -fno-inline-functions-called-once"`, kcflagsBase)
-	} else {
-		kflags = fmt.Sprintf(`KCFLAGS="%s"`, kcflagsBase)
-	}
+	kflags := fmt.Sprintf(`KCFLAGS="%s"`, kcflagsBase)
 	buildCommand := fmt.Sprintf("cd /home/%s/src && %s make -j$(nproc) %s %s %s", user, archFlags, werrorFix, kflags, skipObjtool)
 	result := dockerExec(containerID, buildCommand)
 
@@ -456,11 +443,7 @@ func main() {
 	var (
 		kasan      bool
 		ftrace     bool
-		enable     string
-		disable    string
-		setValue   string
 		strip      bool
-		noInline   bool
 		configFile string
 		noClean    bool
 		arm64      bool
@@ -468,11 +451,7 @@ func main() {
 
 	flag.BoolVar(&kasan, "kasan", false, "Enable KASAN (Kernel Address Sanitizer)")
 	flag.BoolVar(&ftrace, "ftrace", false, "Enable ftrace related Kconfig options")
-	flag.StringVar(&enable, "enable", "", "Add given configs to Kconfig options (comma-separated)")
-	flag.StringVar(&disable, "disable", "", "Disable given configs in Kconfig options (comma-separated)")
-	flag.StringVar(&setValue, "set", "", "Set given configs to specified values (comma-separated)")
 	flag.BoolVar(&strip, "strip", false, "Remove CONFIG_DEBUG_INFO and CONFIG_DEBUG_INFO_DWARF4")
-	flag.BoolVar(&noInline, "no-inline", false, "Disable function inlining")
 	flag.StringVar(&configFile, "config-file", "", "Path to a .config file to use for compilation")
 	flag.BoolVar(&noClean, "no-clean", false, "Skip make mrproper before compilation")
 	flag.BoolVar(&arm64, "arm64", false, "Build ARM64 kernel instead of x86_64")
@@ -562,12 +541,6 @@ func main() {
 		}
 	}
 
-	if enable != "" {
-		for _, opt := range strings.Split(enable, ",") {
-			kconfigOptions[opt] = struct{}{}
-		}
-	}
-
 	cwd, err := os.Getwd()
 	if err != nil {
 		printError(fmt.Sprintf("Failed to determine working directory: %v", err))
@@ -601,11 +574,6 @@ func main() {
 	// "objtool: missing symbol table" error with newer binutils. These Kconfig options
 	// serve as a fallback for older kernels that don't have SKIP_STACK_VALIDATION.
 	kconfigDisable["CONFIG_UNWINDER_ORC"] = struct{}{}
-	if disable != "" {
-		for _, opt := range strings.Split(disable, ",") {
-			kconfigDisable[opt] = struct{}{}
-		}
-	}
 
 	disablePath := filepath.Join(cwd, "config", "disable.txt")
 	if configs, found, ok := loadConfigListFile(disablePath); found {
@@ -625,21 +593,11 @@ func main() {
 	kconfigOptions["CONFIG_UNWINDER_FRAME_POINTER"] = struct{}{}
 	kconfigOptions["CONFIG_FRAME_POINTER"] = struct{}{}
 
-	// Build Kconfig custom values set
-	kconfigSet := make(map[string]struct{})
-	if setValue != "" {
-		for _, opt := range strings.Split(setValue, ",") {
-			kconfigSet[opt] = struct{}{}
-		}
-	}
-
 	// Build the kernel
 	buildKernel(
 		containerID,
 		kconfigOptions,
 		kconfigDisable,
-		kconfigSet,
-		noInline,
 		configFile,
 		!noClean,
 		arm64,
