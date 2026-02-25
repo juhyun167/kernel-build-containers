@@ -7,10 +7,51 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	flag "github.com/spf13/pflag"
 )
+
+// archConfig holds architecture-specific build configuration.
+type archConfig struct {
+	kernelArch   string // ARCH= value for make (e.g. "x86_64", "arm64")
+	crossCompile string // CROSS_COMPILE= prefix (empty for native)
+	defconfig    string // path to default defconfig
+	imagePath    string // path to compressed kernel image
+}
+
+// resolveArchConfig returns build configuration for the given host and target.
+func resolveArchConfig(host, target string) archConfig {
+	cfg := archConfig{}
+	switch target {
+	case "arm64":
+		cfg.kernelArch = "arm64"
+		cfg.defconfig = "arch/arm64/configs/defconfig"
+		cfg.imagePath = "arch/arm64/boot/Image"
+		if host != "arm64" {
+			cfg.crossCompile = "aarch64-linux-gnu-"
+		}
+	default: // x86_64
+		cfg.kernelArch = "x86_64"
+		cfg.defconfig = "arch/x86/configs/x86_64_defconfig"
+		cfg.imagePath = "arch/x86/boot/bzImage"
+		if host != "amd64" {
+			cfg.crossCompile = "x86_64-linux-gnu-"
+		}
+	}
+	return cfg
+}
+
+// goArchToTarget maps Go's GOARCH values to kernel target names.
+func goArchToTarget(goarch string) string {
+	switch goarch {
+	case "arm64":
+		return "arm64"
+	default:
+		return "x86_64"
+	}
+}
 
 // needSudo checks if the current user needs sudo to run docker commands.
 func needSudo() bool {
@@ -149,8 +190,6 @@ func startContainer(compiler, srcPath, outPath string) string {
 	cmd := runDocker("run", "-d",
 		"-v", srcMount,
 		"-v", outMount,
-		"-e", "ARCH=x86_64",
-		"-e", "CROSS_COMPILE=x86_64-linux-gnu-",
 		"-w", workDir,
 		imageName,
 		"sleep", "infinity",
@@ -247,20 +286,21 @@ func buildKernel(
 	kconfigDisable map[string]struct{},
 	configFile string,
 	makeClean bool,
-	isArm64 bool,
+	target string,
 ) {
 	printInfo("Starting kernel build process")
 
 	user := getUsername()
-	// Set architecture flags for cross-compilation if building for ARM64
+	// Set architecture flags based on host and target architecture
+	arch := resolveArchConfig(runtime.GOARCH, target)
 	archFlags := ""
-	archEnv := ""
-	defconfigPath := "arch/x86/configs/x86_64_defconfig"
-	if isArm64 {
-		archFlags = "ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
-		archEnv = "ARCH=arm64"
-		defconfigPath = "arch/arm64/configs/defconfig"
+	if arch.crossCompile != "" {
+		archFlags = fmt.Sprintf("ARCH=%s CROSS_COMPILE=%s", arch.kernelArch, arch.crossCompile)
+	} else {
+		archFlags = fmt.Sprintf("ARCH=%s", arch.kernelArch)
 	}
+	archEnv := fmt.Sprintf("ARCH=%s", arch.kernelArch)
+	defconfigPath := arch.defconfig
 
 	// Clean the build directory if requested
 	if makeClean {
@@ -319,6 +359,11 @@ func buildKernel(
 		printInfo("Skipping clean and config steps; previous .config will be used")
 	}
 
+	// Ensure .config is complete and consistent before compiling.
+	// This silently sets any new/unresolved options to their defaults,
+	// preventing interactive prompts during the build.
+	printInfo("Running make olddefconfig to finalize .config")
+	dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags))
 
 	// Compile the kernel
 	printInfo("Starting kernel compilation")
@@ -446,7 +491,7 @@ func main() {
 		strip      bool
 		configFile string
 		noClean    bool
-		arm64      bool
+		target     string
 	)
 
 	flag.BoolVar(&kasan, "kasan", false, "Enable KASAN (Kernel Address Sanitizer)")
@@ -454,7 +499,7 @@ func main() {
 	flag.BoolVar(&strip, "strip", false, "Remove CONFIG_DEBUG_INFO and CONFIG_DEBUG_INFO_DWARF4")
 	flag.StringVar(&configFile, "config-file", "", "Path to a .config file to use for compilation")
 	flag.BoolVar(&noClean, "no-clean", false, "Skip make mrproper before compilation")
-	flag.BoolVar(&arm64, "arm64", false, "Build ARM64 kernel instead of x86_64")
+	flag.StringVar(&target, "target", goArchToTarget(runtime.GOARCH), "Target architecture: x86_64 or arm64 (default: native)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] <compiler> <source_path> [destination]\n\n", os.Args[0])
@@ -472,6 +517,12 @@ func main() {
 	}
 
 	flag.Parse()
+
+	// Validate target architecture
+	if target != "x86_64" && target != "arm64" {
+		printError(fmt.Sprintf("Unsupported target architecture: %s (supported: x86_64, arm64)", target))
+		os.Exit(1)
+	}
 
 	// Parse positional arguments
 	args := flag.Args()
@@ -600,7 +651,7 @@ func main() {
 		kconfigDisable,
 		configFile,
 		!noClean,
-		arm64,
+		target,
 	)
 
 	// Cleanup: stop the container
@@ -612,16 +663,9 @@ func main() {
 
 	var copyErr error
 	vmlinuxSrc := filepath.Join(sourcePathAbs, "vmlinux")
-
-	if arm64 {
-		// ARM64 uses Image file
-		imageSrc := filepath.Join(sourcePathAbs, "arch/arm64/boot/Image")
-		copyErr = copyFiles([]string{vmlinuxSrc, imageSrc}, destinationAbs)
-	} else {
-		// x86_64 uses bzImage file
-		bzimageSrc := filepath.Join(sourcePathAbs, "arch/x86/boot/bzImage")
-		copyErr = copyFiles([]string{vmlinuxSrc, bzimageSrc}, destinationAbs)
-	}
+	arch := resolveArchConfig(runtime.GOARCH, target)
+	imageSrc := filepath.Join(sourcePathAbs, arch.imagePath)
+	copyErr = copyFiles([]string{vmlinuxSrc, imageSrc}, destinationAbs)
 
 	if copyErr != nil {
 		printError("Failed to copy output files")
