@@ -449,6 +449,51 @@ func copyFiles(sources []string, dest string) error {
 }
 
 var configNamePattern = regexp.MustCompile(`^CONFIG_[A-Z0-9_]+$`)
+var configLinePattern = regexp.MustCompile(`^(CONFIG_[A-Z0-9_]+)=(y|n)$`)
+
+// parseConfigTxt parses a kernel-config-style file where each line is
+// CONFIG_FOO=y or CONFIG_FOO=n. Returns enable list, disable list, and ok.
+func parseConfigTxt(content string) ([]string, []string, bool) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return nil, nil, false
+	}
+
+	var enable, disable []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		m := configLinePattern.FindStringSubmatch(line)
+		if m == nil {
+			return nil, nil, false
+		}
+		if m[2] == "y" {
+			enable = append(enable, m[1])
+		} else {
+			disable = append(disable, m[1])
+		}
+	}
+
+	return enable, disable, true
+}
+
+// loadConfigTxtFile reads and parses a config.txt file.
+// Returns enable list, disable list, found, ok.
+func loadConfigTxtFile(path string) ([]string, []string, bool, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, false, false
+		}
+		printError(fmt.Sprintf("Failed to read %s: %v", path, err))
+		return nil, nil, true, false
+	}
+
+	enable, disable, ok := parseConfigTxt(string(data))
+	return enable, disable, true, ok
+}
 
 func parseConfigList(content string) ([]string, bool) {
 	trimmed := strings.TrimSpace(content)
@@ -510,10 +555,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  destination   Destination to copy the output files (default: .)\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nConfig files:\n")
+		fmt.Fprintf(os.Stderr, "\nConfig files (read from config/ directory in cwd if present):\n")
+		fmt.Fprintf(os.Stderr, "  config/config.txt   Kernel config format: CONFIG_FOO=y to enable, CONFIG_FOO=n to disable\n")
 		fmt.Fprintf(os.Stderr, "  config/enable.txt   Comma-separated CONFIG_* options to enable (=y)\n")
 		fmt.Fprintf(os.Stderr, "  config/disable.txt  Comma-separated CONFIG_* options to disable\n")
-		fmt.Fprintf(os.Stderr, "  These files are read from the config/ directory in cwd if present.\n")
+		fmt.Fprintf(os.Stderr, "  Note: config.txt and enable.txt/disable.txt are mutually exclusive.\n")
 	}
 
 	flag.Parse()
@@ -598,26 +644,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	enablePath := filepath.Join(cwd, "config", "enable.txt")
-	if configs, found, ok := loadConfigListFile(enablePath); found {
-		if ok {
-			printInfo(fmt.Sprintf("Detected config/enable.txt: adding %d configs", len(configs)))
-			for _, opt := range configs {
-				kconfigOptions[opt] = struct{}{}
-			}
-		} else {
-			printError("Invalid config/enable.txt format; ignoring")
-		}
-	} else {
-		printInfo("config/enable.txt not found; skipping")
-	}
-
-	// Handle strip option
-	if strip {
-		delete(kconfigOptions, "CONFIG_DEBUG_INFO")
-		delete(kconfigOptions, "CONFIG_DEBUG_INFO_DWARF4")
-	}
-
 	// Build Kconfig disable set
 	kconfigDisable := make(map[string]struct{})
 	// Disable ORC unwinder - we use frame pointer unwinder instead (enabled below).
@@ -626,18 +652,71 @@ func main() {
 	// serve as a fallback for older kernels that don't have SKIP_STACK_VALIDATION.
 	kconfigDisable["CONFIG_UNWINDER_ORC"] = struct{}{}
 
+	// Check for config files and enforce mutual exclusivity
+	enablePath := filepath.Join(cwd, "config", "enable.txt")
 	disablePath := filepath.Join(cwd, "config", "disable.txt")
-	if configs, found, ok := loadConfigListFile(disablePath); found {
-		if ok {
-			printInfo(fmt.Sprintf("Detected config/disable.txt: adding %d configs", len(configs)))
-			for _, opt := range configs {
-				kconfigDisable[opt] = struct{}{}
+	configTxtPath := filepath.Join(cwd, "config", "config.txt")
+
+	_, enableExists := os.Stat(enablePath)
+	_, disableExists := os.Stat(disablePath)
+	_, configTxtExists := os.Stat(configTxtPath)
+
+	hasLegacy := enableExists == nil || disableExists == nil
+	hasConfigTxt := configTxtExists == nil
+
+	if hasConfigTxt && hasLegacy {
+		printError("config/config.txt cannot be used together with config/enable.txt or config/disable.txt")
+		printError("Please use either config.txt (CONFIG_FOO=y/n format) or enable.txt/disable.txt, not both")
+		os.Exit(1)
+	}
+
+	if hasConfigTxt {
+		if enable, disable, found, ok := loadConfigTxtFile(configTxtPath); found {
+			if ok {
+				printInfo(fmt.Sprintf("Detected config/config.txt: %d enable, %d disable", len(enable), len(disable)))
+				for _, opt := range enable {
+					kconfigOptions[opt] = struct{}{}
+				}
+				for _, opt := range disable {
+					kconfigDisable[opt] = struct{}{}
+				}
+			} else {
+				printError("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
+				os.Exit(1)
 			}
-		} else {
-			printError("Invalid config/disable.txt format; ignoring")
 		}
 	} else {
-		printInfo("config/disable.txt not found; skipping")
+		if configs, found, ok := loadConfigListFile(enablePath); found {
+			if ok {
+				printInfo(fmt.Sprintf("Detected config/enable.txt: adding %d configs", len(configs)))
+				for _, opt := range configs {
+					kconfigOptions[opt] = struct{}{}
+				}
+			} else {
+				printError("Invalid config/enable.txt format; ignoring")
+			}
+		} else {
+			printInfo("config/enable.txt not found; skipping")
+		}
+
+		if configs, found, ok := loadConfigListFile(disablePath); found {
+			if ok {
+				printInfo(fmt.Sprintf("Detected config/disable.txt: adding %d configs", len(configs)))
+				for _, opt := range configs {
+					kconfigDisable[opt] = struct{}{}
+				}
+			} else {
+				printError("Invalid config/disable.txt format; ignoring")
+			}
+		} else {
+			printInfo("config/disable.txt not found; skipping")
+		}
+	}
+
+	// Handle strip option
+	if strip {
+		delete(kconfigOptions, "CONFIG_DEBUG_INFO")
+		delete(kconfigOptions, "CONFIG_DEBUG_INFO_DWARF4")
 	}
 
 	// Enable frame pointer unwinder as alternative to ORC (which requires objtool)
