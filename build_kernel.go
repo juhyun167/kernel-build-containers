@@ -307,6 +307,15 @@ func buildKernel(
 		printInfo("Executing make mrproper")
 		dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make mrproper", user, archFlags))
 
+		// Clean stale objtool/tools binaries that may have been built on the host
+		// or in a container with a different glibc version. make mrproper doesn't
+		// clean tools/objtool/ (it has its own build system), and stale binaries
+		// cause GLIBC version mismatch errors when the container's glibc is older.
+		printInfo("Cleaning stale tools/objtool build artifacts")
+		dockerExec(containerID, fmt.Sprintf(
+			"cd /home/%s/src && find tools/ -name '*.o' -o -name '.*.cmd' -o -name '.*.d' -o -name 'fixdep' -o -name 'objtool' | xargs rm -f 2>/dev/null; true",
+			user))
+
 		// Configure the kernel using merge_config.sh to properly resolve dependencies
 		hasKconfigOptions := len(kconfigOptions) > 0 || len(kconfigDisable) > 0
 
@@ -651,6 +660,10 @@ func main() {
 	// "objtool: missing symbol table" error with newer binutils. These Kconfig options
 	// serve as a fallback for older kernels that don't have SKIP_STACK_VALIDATION.
 	kconfigDisable["CONFIG_UNWINDER_ORC"] = struct{}{}
+	// Disable stack validation to prevent objtool from being built at all.
+	// This avoids GLIBC mismatch errors when stale objtool binaries exist in
+	// the source tree from a previous build with a different toolchain.
+	kconfigDisable["CONFIG_STACK_VALIDATION"] = struct{}{}
 
 	// Check for config files and enforce mutual exclusivity
 	enablePath := filepath.Join(cwd, "config", "enable.txt")
