@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"os/exec"
@@ -457,7 +458,6 @@ func copyFiles(sources []string, dest string) error {
 	return nil
 }
 
-var configNamePattern = regexp.MustCompile(`^CONFIG_[A-Z0-9_]+$`)
 var configLinePattern = regexp.MustCompile(`^(CONFIG_[A-Z0-9_]+)=(y|n)$`)
 
 // parseConfigTxt parses a kernel-config-style file where each line is
@@ -504,39 +504,6 @@ func loadConfigTxtFile(path string) ([]string, []string, bool, bool) {
 	return enable, disable, true, ok
 }
 
-func parseConfigList(content string) ([]string, bool) {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return nil, false
-	}
-
-	parts := strings.Split(trimmed, ",")
-	configs := make([]string, 0, len(parts))
-	for _, part := range parts {
-		name := strings.TrimSpace(part)
-		if name == "" || !configNamePattern.MatchString(name) {
-			return nil, false
-		}
-		configs = append(configs, name)
-	}
-
-	return configs, true
-}
-
-func loadConfigListFile(path string) ([]string, bool, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, false
-		}
-		printError(fmt.Sprintf("Failed to read %s: %v", path, err))
-		return nil, true, false
-	}
-
-	configs, ok := parseConfigList(string(data))
-	return configs, true, ok
-}
-
 func main() {
 	// Define flags
 	var (
@@ -564,11 +531,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  destination   Destination to copy the output files (default: .)\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nConfig files (read from config/ directory in cwd if present):\n")
-		fmt.Fprintf(os.Stderr, "  config/config.txt   Kernel config format: CONFIG_FOO=y to enable, CONFIG_FOO=n to disable\n")
-		fmt.Fprintf(os.Stderr, "  config/enable.txt   Comma-separated CONFIG_* options to enable (=y)\n")
-		fmt.Fprintf(os.Stderr, "  config/disable.txt  Comma-separated CONFIG_* options to disable\n")
-		fmt.Fprintf(os.Stderr, "  Note: config.txt and enable.txt/disable.txt are mutually exclusive.\n")
+		fmt.Fprintf(os.Stderr, "\nConfig file (read from config/config.txt in cwd if present):\n")
+		fmt.Fprintf(os.Stderr, "  Each line is CONFIG_FOO=y to enable or CONFIG_FOO=n to disable.\n")
+		fmt.Fprintf(os.Stderr, "  Lines starting with # are comments. Example:\n\n")
+		fmt.Fprintf(os.Stderr, "    # Enable userfaultfd for heap exploitation\n")
+		fmt.Fprintf(os.Stderr, "    CONFIG_USERFAULTFD=y\n")
+		fmt.Fprintf(os.Stderr, "    # Disable KASLR for easier debugging\n")
+		fmt.Fprintf(os.Stderr, "    CONFIG_RANDOMIZE_BASE=n\n\n")
+		fmt.Fprintf(os.Stderr, "  When used with --config-file, config.txt options override the base config.\n")
 	}
 
 	flag.Parse()
@@ -665,64 +635,33 @@ func main() {
 	// the source tree from a previous build with a different toolchain.
 	kconfigDisable["CONFIG_STACK_VALIDATION"] = struct{}{}
 
-	// Check for config files and enforce mutual exclusivity
-	enablePath := filepath.Join(cwd, "config", "enable.txt")
-	disablePath := filepath.Join(cwd, "config", "disable.txt")
+	// Load config/config.txt if present
 	configTxtPath := filepath.Join(cwd, "config", "config.txt")
+	if enable, disable, found, ok := loadConfigTxtFile(configTxtPath); found {
+		if ok {
+			printInfo(fmt.Sprintf("Detected config/config.txt: %d enable, %d disable", len(enable), len(disable)))
 
-	_, enableExists := os.Stat(enablePath)
-	_, disableExists := os.Stat(disablePath)
-	_, configTxtExists := os.Stat(configTxtPath)
-
-	hasLegacy := enableExists == nil || disableExists == nil
-	hasConfigTxt := configTxtExists == nil
-
-	if hasConfigTxt && hasLegacy {
-		printError("config/config.txt cannot be used together with config/enable.txt or config/disable.txt")
-		printError("Please use either config.txt (CONFIG_FOO=y/n format) or enable.txt/disable.txt, not both")
-		os.Exit(1)
-	}
-
-	if hasConfigTxt {
-		if enable, disable, found, ok := loadConfigTxtFile(configTxtPath); found {
-			if ok {
-				printInfo(fmt.Sprintf("Detected config/config.txt: %d enable, %d disable", len(enable), len(disable)))
-				for _, opt := range enable {
-					kconfigOptions[opt] = struct{}{}
+			// Warn user that config.txt will override --config-file
+			if configFile != "" {
+				fmt.Printf("config/config.txt will override options from --config-file. Continue? [y/n] ")
+				scanner := bufio.NewScanner(os.Stdin)
+				scanner.Scan()
+				answer := strings.TrimSpace(strings.ToLower(scanner.Text()))
+				if answer != "y" && answer != "yes" {
+					printInfo("Aborted by user")
+					os.Exit(0)
 				}
-				for _, opt := range disable {
-					kconfigDisable[opt] = struct{}{}
-				}
-			} else {
-				printError("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
-				os.Exit(1)
 			}
-		}
-	} else {
-		if configs, found, ok := loadConfigListFile(enablePath); found {
-			if ok {
-				printInfo(fmt.Sprintf("Detected config/enable.txt: adding %d configs", len(configs)))
-				for _, opt := range configs {
-					kconfigOptions[opt] = struct{}{}
-				}
-			} else {
-				printError("Invalid config/enable.txt format; ignoring")
+
+			for _, opt := range enable {
+				kconfigOptions[opt] = struct{}{}
+			}
+			for _, opt := range disable {
+				kconfigDisable[opt] = struct{}{}
 			}
 		} else {
-			printInfo("config/enable.txt not found; skipping")
-		}
-
-		if configs, found, ok := loadConfigListFile(disablePath); found {
-			if ok {
-				printInfo(fmt.Sprintf("Detected config/disable.txt: adding %d configs", len(configs)))
-				for _, opt := range configs {
-					kconfigDisable[opt] = struct{}{}
-				}
-			} else {
-				printError("Invalid config/disable.txt format; ignoring")
-			}
-		} else {
-			printInfo("config/disable.txt not found; skipping")
+			printError("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
+			os.Exit(1)
 		}
 	}
 
