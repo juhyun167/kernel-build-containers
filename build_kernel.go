@@ -586,7 +586,11 @@ func main() {
 		"CONFIG_CONFIGFS_FS",
 		"CONFIG_SECURITYFS",
 		"CONFIG_MEMCG",
-		"CONFIG_MEMCG_KMEM",
+		// Note: CONFIG_MEMCG_KMEM is intentionally omitted — it is a
+		// prompt-less bool that is auto-enabled by CONFIG_MEMCG in the
+		// Kconfig dependency system. Including it here would be harmless
+		// but misleading, since it cannot be independently disabled via
+		// config fragments.
 	}
 	for _, opt := range defaultOptions {
 		kconfigOptions[opt] = struct{}{}
@@ -655,9 +659,28 @@ func main() {
 
 			for _, opt := range enable {
 				kconfigOptions[opt] = struct{}{}
+				delete(kconfigDisable, opt)
 			}
+			// Known Kconfig parent→child relationships among default options.
+			// Disabling a child that is auto-enabled by its parent requires
+			// also disabling the parent, since Kconfig will silently re-enable
+			// prompt-less or select-forced children.
+			kconfigParents := map[string]string{
+				"CONFIG_MEMCG_KMEM": "CONFIG_MEMCG",
+			}
+
 			for _, opt := range disable {
 				kconfigDisable[opt] = struct{}{}
+				delete(kconfigOptions, opt)
+				if parent, ok := kconfigParents[opt]; ok {
+					if _, enabled := kconfigOptions[parent]; enabled {
+						printInfo(fmt.Sprintf(
+							"%s is auto-enabled by %s; disabling %s as well",
+							opt, parent, parent))
+						kconfigDisable[parent] = struct{}{}
+						delete(kconfigOptions, parent)
+					}
+				}
 			}
 		} else {
 			printError("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
