@@ -1,2 +1,3 @@
-build_kernel
+/build_kernel
+/build_container
 .claude/
