@@ -160,8 +160,8 @@ func TestDockerBuildArgsClang(t *testing.T) {
 func TestEmbeddedContainerDockerfile(t *testing.T) {
 	dockerfile := kernelbuild.EmbeddedContainerDockerfile()
 	required := []string{
-		"ARG UBUNTU_VERSION",
-		"FROM ubuntu:${UBUNTU_VERSION}",
+		"ARG UBUNTU_VERSION=22.04",
+		"FROM ubuntu:${UBUNTU_VERSION} AS base",
 		"ARG GCC_VERSION",
 		"ARG CLANG_VERSION",
 		"CMD [\"bash\"]",
