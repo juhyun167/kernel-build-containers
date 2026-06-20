@@ -13,13 +13,6 @@ func main() {
 		return
 	}
 
-	useSudo := kernelbuild.UserNeedsSudo()
-	if useSudo {
-		fmt.Println("Hey, we gonna use sudo for running docker")
-	} else {
-		fmt.Println("Hey, you are in docker group, sudo is not needed")
-	}
-
 	builds, err := kernelbuild.SelectContainerBuilds(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -27,12 +20,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	if len(os.Args) == 1 {
-		fmt.Println("Building all gcc and clang containers")
-	} else if builds[0].Compiler == "clang" {
-		fmt.Printf("CLANG_VERSION is set to: %d\n", builds[0].Requested)
+	useSudo := kernelbuild.UserNeedsSudo()
+	if useSudo {
+		fmt.Println("Hey, we gonna use sudo for running docker")
 	} else {
-		fmt.Printf("GCC_VERSION is set to: %d\n", builds[0].Requested)
+		fmt.Println("Hey, you are in docker group, sudo is not needed")
 	}
 
 	identity, err := kernelbuild.CurrentHostIdentity()

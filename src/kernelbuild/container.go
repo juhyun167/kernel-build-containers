@@ -1,14 +1,16 @@
 package kernelbuild
 
 import (
+	_ "embed"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
 )
+
+//go:embed container.Dockerfile
+var containerDockerfile string
 
 const (
 	MinGCCVersion   = 4
@@ -33,8 +35,6 @@ type HostIdentity struct {
 	GroupName string
 	GID       string
 }
-
-var compilerPattern = regexp.MustCompile(`^(gcc|clang)-([0-9]+)$`)
 
 var gccContainerBuilds = []ContainerBuild{
 	{Compiler: "gcc", Requested: 4, GCCVersion: "4.9", UbuntuVersion: "16.04"},
@@ -75,70 +75,79 @@ func AllContainerBuilds() []ContainerBuild {
 	return builds
 }
 
-func findContainerBuild(compiler string, version int) (ContainerBuild, bool) {
-	builds := gccContainerBuilds
-	if compiler == "clang" {
-		builds = clangContainerBuilds
-	}
-
-	for _, build := range builds {
-		if build.Requested == version {
+func findContainerBuild(name string) (ContainerBuild, bool) {
+	for _, build := range AllContainerBuilds() {
+		if build.compilerName() == name {
 			return build, true
 		}
 	}
 	return ContainerBuild{}, false
 }
 
-// SelectContainerBuilds resolves zero or one compiler-version argument into builds.
+func (cfg ContainerBuild) compilerName() string {
+	if cfg.Compiler == "clang" {
+		return "clang-" + cfg.ClangVersion
+	}
+	return "gcc-" + cfg.GCCVersion
+}
+
+func supportedContainerBuildNames() []string {
+	builds := AllContainerBuilds()
+	names := make([]string, 0, len(builds))
+	for _, build := range builds {
+		names = append(names, build.compilerName())
+	}
+	return names
+}
+
+// SelectContainerBuilds resolves one compiler or comma-separated compiler list argument.
 func SelectContainerBuilds(args []string) ([]ContainerBuild, error) {
 	if len(args) == 0 {
-		return AllContainerBuilds(), nil
+		return nil, fmt.Errorf("missing compiler list")
 	}
 	if len(args) != 1 {
-		return nil, fmt.Errorf("expected zero or one compiler-version argument")
+		return nil, fmt.Errorf("expected exactly one compiler list argument; use commas with no spaces")
+	}
+	if strings.ContainsAny(args[0], " \t\r\n") {
+		return nil, fmt.Errorf("spaces are not allowed in the compiler list; use commas with no spaces")
 	}
 
-	matches := compilerPattern.FindStringSubmatch(args[0])
-	if matches == nil {
-		return nil, fmt.Errorf("invalid compiler version format")
+	names := strings.Split(args[0], ",")
+	builds := make([]ContainerBuild, 0, len(names))
+	for _, name := range names {
+		if name == "" {
+			return nil, fmt.Errorf("empty compiler name in %q", args[0])
+		}
+		build, ok := findContainerBuild(name)
+		if !ok {
+			return nil, fmt.Errorf(
+				"unsupported compiler %q (supported: %s)",
+				name,
+				strings.Join(supportedContainerBuildNames(), ","),
+			)
+		}
+		builds = append(builds, build)
 	}
 
-	compiler := matches[1]
-	version, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return nil, fmt.Errorf("invalid compiler version: %w", err)
-	}
-
-	build, ok := findContainerBuild(compiler, version)
-	if !ok {
-		return nil, fmt.Errorf(
-			"for gcc, version must be between %d and %d; for clang, version must be between %d and %d",
-			MinGCCVersion,
-			MaxGCCVersion,
-			MinClangVersion,
-			MaxClangVersion,
-		)
-	}
-
-	return []ContainerBuild{build}, nil
+	return builds, nil
 }
 
 // ShowContainerBuildHelp writes build_container usage help.
 func ShowContainerBuildHelp(w io.Writer, program string) {
-	fmt.Fprintf(w, "\nUsage: %s [compiler-version]\n", program)
+	fmt.Fprintf(w, "\nUsage: %s <compiler-list>\n", program)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Build containers for different compiler versions")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Arguments:")
-	fmt.Fprintf(w, "  gcc-<version>    where <version> is between %d and %d\n", MinGCCVersion, MaxGCCVersion)
-	fmt.Fprintf(w, "  clang-<version>  where <version> is between %d and %d\n", MinClangVersion, MaxClangVersion)
+	fmt.Fprintln(w, "  compiler-list    one compiler or comma-separated compilers with no spaces")
+	fmt.Fprintf(w, "                   supported: %s\n", strings.Join(supportedContainerBuildNames(), ","))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Examples:")
-	fmt.Fprintf(w, "  %s gcc-8       # build \"kernel-build-container:gcc-8\"\n", program)
-	fmt.Fprintf(w, "  %s clang-15    # build \"kernel-build-container:clang-15\"\n", program)
-	fmt.Fprintf(w, "  %s             # no compiler specified, build all the containers\n", program)
+	fmt.Fprintf(w, "  %s gcc-11            # build \"kernel-build-container:gcc-11\"\n", program)
+	fmt.Fprintf(w, "  %s gcc-4.9,gcc-11    # build both containers\n", program)
+	fmt.Fprintf(w, "  %s clang-15,gcc-12   # build both containers\n", program)
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "The command will exit with an error if the version is out of range or the format is incorrect")
+	fmt.Fprintln(w, "The command validates the full list before starting any Docker build")
 }
 
 func commandOutput(name string, args ...string) (string, error) {
@@ -192,8 +201,34 @@ func dockerCommand(useSudo bool, args ...string) *exec.Cmd {
 	return exec.Command("docker", args...)
 }
 
+// EmbeddedContainerDockerfile returns the Dockerfile used by build_container.
+func EmbeddedContainerDockerfile() string {
+	return containerDockerfile
+}
+
+// WriteContainerBuildContext creates a temporary Docker build context containing
+// the embedded Dockerfile. Call the returned cleanup function when done.
+func WriteContainerBuildContext() (string, func(), error) {
+	contextDir, err := os.MkdirTemp("", "kernel-build-container-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("failed to create temporary build context: %w", err)
+	}
+
+	cleanup := func() {
+		os.RemoveAll(contextDir)
+	}
+
+	dockerfilePath := contextDir + string(os.PathSeparator) + "Dockerfile"
+	if err := os.WriteFile(dockerfilePath, []byte(containerDockerfile), 0644); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("failed to write embedded Dockerfile: %w", err)
+	}
+
+	return contextDir, cleanup, nil
+}
+
 // DockerBuildArgs returns the docker build arguments for a compiler container.
-func DockerBuildArgs(cfg ContainerBuild, identity HostIdentity) []string {
+func DockerBuildArgs(cfg ContainerBuild, identity HostIdentity, contextDir string) []string {
 	args := []string{"build"}
 	if cfg.Compiler == "clang" {
 		args = append(args,
@@ -213,7 +248,7 @@ func DockerBuildArgs(cfg ContainerBuild, identity HostIdentity) []string {
 		"--build-arg", "GNAME="+identity.GroupName,
 		"--build-arg", "GID="+identity.GID,
 		"-t", cfg.ImageTag(),
-		".",
+		contextDir,
 	)
 	return args
 }
@@ -235,7 +270,13 @@ func BuildContainer(cfg ContainerBuild, identity HostIdentity, useSudo bool) err
 		)
 	}
 
-	cmd := dockerCommand(useSudo, DockerBuildArgs(cfg, identity)...)
+	contextDir, cleanup, err := WriteContainerBuildContext()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmd := dockerCommand(useSudo, DockerBuildArgs(cfg, identity, contextDir)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

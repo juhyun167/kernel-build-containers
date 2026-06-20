@@ -9,9 +9,10 @@ toolchains for the other supported 64-bit target.
 ```sh
 make
 ./build_container gcc-11
+./build_container gcc-4.9,gcc-11
 ```
 
-Omit the argument to build all configured GCC and Clang images.
+Pass one compiler, or a comma-separated compiler list with no spaces.
 
 ## Build a Kernel
 
