@@ -1,0 +1,201 @@
+#!/bin/bash
+
+set -e
+
+show_help() {
+        echo "usage: run_build_container compiler [options] src_dir out_dir"
+        echo ""
+        echo "  compiler          - compiler version (e.g., gcc-11, clang-15)"
+        echo "  -d, --detach      - run in detached mode (for scripting)"
+        echo "  -t, --target arch - target architecture: x86_64 or arm64 (default: image architecture)"
+        echo "  src_dir           - source code directory to mount at ~/src"
+        echo "  out_dir           - build output directory to mount at ~/out"
+        echo ""
+        echo "Without -d: starts an interactive bash session in the container at ~/src"
+        echo "With -d: starts container in background and prints container ID"
+}
+
+if [ $# -lt 1 ]; then
+        show_help
+        exit 1
+fi
+
+case "$1" in
+        -h|--help)
+                show_help
+                exit 0
+                ;;
+        -*)
+                echo "Compiler must be the first argument"
+                show_help
+                exit 1
+                ;;
+esac
+
+COMPILER=$1
+shift
+
+# Parse options after compiler.
+DETACHED=0
+TARGET=""
+POSITIONAL=()
+while [ $# -gt 0 ]; do
+        case "$1" in
+                -d|--detach|--detached)
+                        DETACHED=1
+                        shift
+                        ;;
+                -t|--target)
+                        if [ $# -lt 2 ]; then
+                                echo "$1 requires a target architecture"
+                                exit 1
+                        fi
+                        TARGET="$2"
+                        shift 2
+                        ;;
+                -h|--help)
+                        show_help
+                        exit 0
+                        ;;
+                --)
+                        shift
+                        while [ $# -gt 0 ]; do
+                                POSITIONAL+=("$1")
+                                shift
+                        done
+                        ;;
+                -*)
+                        echo "Unknown option: $1"
+                        show_help
+                        exit 1
+                        ;;
+                *)
+                        POSITIONAL+=("$1")
+                        shift
+                        ;;
+        esac
+done
+
+if [ ${#POSITIONAL[@]} -ne 2 ]; then
+        show_help
+        exit 1
+fi
+
+SRC="${POSITIONAL[0]}"
+OUT="${POSITIONAL[1]}"
+
+groups | grep docker > /dev/null 2>&1
+NEED_SUDO=$?
+
+if [ $NEED_SUDO -eq 1 ]
+then
+        echo "Hey, we gonna use sudo for running docker"
+        SUDO_CMD="sudo"
+else
+        echo "Hey, you are in docker group, sudo is not needed"
+        SUDO_CMD=""
+fi
+
+normalize_arch() {
+        case "$1" in
+                amd64|x86_64) echo "amd64" ;;
+                arm64|aarch64) echo "arm64" ;;
+                *) echo "$1" ;;
+        esac
+}
+
+if ! IMAGE_ARCH=$($SUDO_CMD docker image inspect --format '{{.Architecture}}' "kernel-build-container:$COMPILER" 2>/dev/null); then
+        echo "Cannot inspect image \"kernel-build-container:$COMPILER\""
+        exit 1
+fi
+
+CONTAINER_ARCH=$(normalize_arch "$IMAGE_ARCH")
+case "$CONTAINER_ARCH" in
+        amd64|arm64) ;;
+        *)
+                echo "Unsupported image architecture: $IMAGE_ARCH"
+                exit 1
+                ;;
+esac
+
+if [ -z "$TARGET" ]; then
+        if [ "$CONTAINER_ARCH" = "arm64" ]; then
+                TARGET="arm64"
+        else
+                TARGET="x86_64"
+        fi
+fi
+
+case "$TARGET" in
+        x86_64)
+                KERNEL_ARCH="x86_64"
+                if [ "$CONTAINER_ARCH" != "amd64" ]; then
+                        CROSS_COMPILE="x86_64-linux-gnu-"
+                else
+                        CROSS_COMPILE=""
+                fi
+                ;;
+        arm64)
+                KERNEL_ARCH="arm64"
+                if [ "$CONTAINER_ARCH" != "arm64" ]; then
+                        CROSS_COMPILE="aarch64-linux-gnu-"
+                else
+                        CROSS_COMPILE=""
+                fi
+                ;;
+        *)
+                echo "Unsupported target architecture: $TARGET (supported: x86_64, arm64)"
+                exit 1
+                ;;
+esac
+
+# Clean up any existing container.id file
+CIDFILE="$OUT/container.id"
+if [ -f "$CIDFILE" ]
+then
+        echo "Found existing container.id file, cleaning it up..."
+        OLD_CID=$(cat "$CIDFILE")
+        # Try to stop the old container if it's still running
+        if $SUDO_CMD docker ps -q --filter "id=$OLD_CID" | grep -q .; then
+                echo "Stopping old container $OLD_CID..."
+                $SUDO_CMD docker stop "$OLD_CID" > /dev/null 2>&1 || true
+        fi
+        rm -f "$CIDFILE"
+        echo "Cleanup complete"
+fi
+
+echo "Starting \"kernel-build-container:$COMPILER\""
+echo "Source code directory \"$SRC\" is mounted at \"~/src\""
+echo "Build output directory \"$OUT\" is mounted at \"~/out\""
+echo "Container architecture \"$CONTAINER_ARCH\", target \"$TARGET\""
+if [ -n "$CROSS_COMPILE" ]; then
+        echo "CROSS_COMPILE=\"$CROSS_COMPILE\""
+fi
+echo ""
+
+ENV_ARGS=(-e "ARCH=$KERNEL_ARCH")
+if [ -n "$CROSS_COMPILE" ]; then
+        ENV_ARGS+=(-e "CROSS_COMPILE=$CROSS_COMPILE")
+fi
+
+# Z for setting SELinux label
+if [ $DETACHED -eq 1 ]; then
+        # Detached mode: start container in background for scripting
+        CONTAINER_ID=$($SUDO_CMD docker run -d \
+          -v "$SRC:/home/$(id -nu)/src:Z" \
+          -v "$OUT:/home/$(id -nu)/out:Z" \
+          "${ENV_ARGS[@]}" \
+          -w "/home/$(id -nu)/src" \
+          kernel-build-container:$COMPILER \
+          sleep infinity)
+        echo "$CONTAINER_ID"
+else
+        # Interactive mode: start bash session
+        $SUDO_CMD docker run -it --rm \
+          -v "$SRC:/home/$(id -nu)/src:Z" \
+          -v "$OUT:/home/$(id -nu)/out:Z" \
+          "${ENV_ARGS[@]}" \
+          -w "/home/$(id -nu)/src" \
+          kernel-build-container:$COMPILER \
+          bash
+fi
