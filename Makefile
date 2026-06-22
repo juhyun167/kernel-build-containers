@@ -5,7 +5,7 @@ BUILD_CONTAINER_CMD = ./src/cmd/build_container
 BINARIES = $(BUILD_KERNEL) $(BUILD_CONTAINER)
 SRC = $(shell find src -name '*.go')
 RUN_CONTAINER = run_build_container
-PREFIX ?= /usr/local
+PREFIX ?= $(HOME)/.local
 BINDIR = $(PREFIX)/bin
 
 .PHONY: all clean install uninstall

@@ -16,22 +16,11 @@ import (
 	flag "github.com/spf13/pflag"
 )
 
-// needSudo checks if the current user needs sudo to run docker commands.
-func needSudo() bool {
-	cmd := exec.Command("groups")
-	output, err := cmd.Output()
-	if err != nil {
-		return true
-	}
-	return !strings.Contains(string(output), "docker")
-}
+var dockerRunner kernelbuild.DockerRunner
 
-// runDocker executes a docker command, using sudo if necessary.
+// runDocker executes a docker command using the detected Docker runner.
 func runDocker(args ...string) *exec.Cmd {
-	if needSudo() {
-		return exec.Command("sudo", append([]string{"docker"}, args...)...)
-	}
-	return exec.Command("docker", args...)
+	return dockerRunner.Command(args...)
 }
 
 // printSuccess prints a success message in green color.
@@ -113,26 +102,30 @@ func stopRunningContainers() {
 	}
 }
 
+func shortContainerID(containerID string) string {
+	if len(containerID) <= 12 {
+		return containerID
+	}
+	return containerID[:12]
+}
+
 // startContainer starts a Docker container for kernel building.
-func startContainer(compiler, srcPath, outPath string) string {
+func startContainer(compiler, srcPath, outPath string) (string, error) {
 	// Convert paths to absolute (required for Docker volume mounts)
 	srcPathAbs, err := filepath.Abs(srcPath)
 	if err != nil {
-		printError(fmt.Sprintf("Failed to resolve source path: %v", err))
-		os.Exit(1)
+		return "", fmt.Errorf("failed to resolve source path: %w", err)
 	}
 
 	outPathAbs, err := filepath.Abs(outPath)
 	if err != nil {
-		printError(fmt.Sprintf("Failed to resolve output path: %v", err))
-		os.Exit(1)
+		return "", fmt.Errorf("failed to resolve output path: %w", err)
 	}
 
 	// Get current username
 	currentUser, err := user.Current()
 	if err != nil {
-		printError(fmt.Sprintf("Failed to get current user: %v", err))
-		os.Exit(1)
+		return "", fmt.Errorf("failed to get current user: %w", err)
 	}
 	username := currentUser.Username
 
@@ -150,27 +143,45 @@ func startContainer(compiler, srcPath, outPath string) string {
 	workDir := fmt.Sprintf("/home/%s/src", username)
 	imageName := fmt.Sprintf("kernel-build-container:%s", compiler)
 
-	cmd := runDocker("run", "-d",
+	runArgs := []string{
+		"run", "-d",
 		"-v", srcMount,
 		"-v", outMount,
+	}
+	runArgs = append(runArgs, dockerRunner.ContainerRunArgs(username)...)
+	runArgs = append(runArgs,
 		"-w", workDir,
 		imageName,
 		"sleep", "infinity",
 	)
 
+	cmd := runDocker(runArgs...)
 	output, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			printError(fmt.Sprintf("Failed to start container: %s", string(exitErr.Stderr)))
-		} else {
-			printError(fmt.Sprintf("Failed to start container: %v", err))
+			return "", fmt.Errorf("failed to start container: %s", strings.TrimSpace(string(exitErr.Stderr)))
 		}
-		os.Exit(1)
+		return "", fmt.Errorf("failed to start container: %w", err)
 	}
 
 	containerID := strings.TrimSpace(string(output))
-	printSuccess(fmt.Sprintf("Started container with ID: %s", containerID[:12]))
-	return containerID
+	printSuccess(fmt.Sprintf("Started container with ID: %s", shortContainerID(containerID)))
+	if err := verifyWritableMounts(containerID, username); err != nil {
+		dockerStop(containerID)
+		return "", err
+	}
+	return containerID, nil
+}
+
+func verifyWritableMounts(containerID, username string) error {
+	srcTest := fmt.Sprintf("/home/%s/src/.kernel-build-write-test", username)
+	outTest := fmt.Sprintf("/home/%s/out/.kernel-build-write-test", username)
+	command := fmt.Sprintf("touch %s %s && rm -f %s %s", srcTest, outTest, srcTest, outTest)
+	if _, err := dockerExecOutput(containerID, command); err != nil {
+		return fmt.Errorf("container cannot write to mounted source/output directories: %w", err)
+	}
+	printSuccess("Mounted source and output directories are writable")
+	return nil
 }
 
 // expandPath expands ~ to the user's home directory.
@@ -196,7 +207,7 @@ func getUsername() string {
 
 // dockerExec executes a command inside the Docker container.
 func dockerExec(containerID, command string) int {
-	cmd := runDocker("exec", "-it", containerID, "bash", "-c", command)
+	cmd := runDocker("exec", "-i", containerID, "bash", "-c", command)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -227,25 +238,23 @@ func dockerExecOutput(containerID, command string) (string, error) {
 }
 
 // detectContainerArch returns the architecture of the running build container.
-func detectContainerArch(containerID string) string {
+func detectContainerArch(containerID string) (string, error) {
 	output, err := dockerExecOutput(containerID, "dpkg --print-architecture")
 	if err != nil {
-		printError(fmt.Sprintf("Failed to detect container architecture: %v", err))
-		os.Exit(1)
+		return "", fmt.Errorf("failed to detect container architecture: %w", err)
 	}
 
 	containerArch := kernelbuild.NormalizeHostArch(output)
 	if containerArch != "amd64" && containerArch != "arm64" {
-		printError(fmt.Sprintf("Unsupported container architecture: %s (supported: amd64, arm64)", output))
-		os.Exit(1)
+		return "", fmt.Errorf("unsupported container architecture: %s (supported: amd64, arm64)", output)
 	}
 
 	printInfo(fmt.Sprintf("Container architecture: %s", containerArch))
-	return containerArch
+	return containerArch, nil
 }
 
 // validateBuildToolchain fails early if the required compiler prefix is missing.
-func validateBuildToolchain(containerID string, arch kernelbuild.ArchConfig) {
+func validateBuildToolchain(containerID string, arch kernelbuild.ArchConfig) error {
 	compiler := "gcc"
 	if arch.CrossCompile != "" {
 		compiler = arch.CrossCompile + "gcc"
@@ -253,10 +262,10 @@ func validateBuildToolchain(containerID string, arch kernelbuild.ArchConfig) {
 
 	path, err := dockerExecOutput(containerID, fmt.Sprintf("command -v %s", compiler))
 	if err != nil {
-		printError(fmt.Sprintf("Required compiler %q is not available in the container", compiler))
-		os.Exit(1)
+		return fmt.Errorf("required compiler %q is not available in the container", compiler)
 	}
 	printInfo(fmt.Sprintf("Using compiler %s (%s)", compiler, path))
+	return nil
 }
 
 // dockerCp copies a file into the Docker container.
@@ -269,6 +278,13 @@ func dockerCp(src, containerID, dst string) error {
 func dockerStop(containerID string) {
 	cmd := runDocker("stop", containerID)
 	cmd.Run()
+}
+
+func dockerExecStep(containerID, description, command string) error {
+	if result := dockerExec(containerID, command); result != 0 {
+		return fmt.Errorf("%s failed (exit code: %d)", description, result)
+	}
+	return nil
 }
 
 // generateConfigFragment creates a Kconfig fragment string from the given options.
@@ -300,13 +316,15 @@ func buildKernel(
 	makeClean bool,
 	target string,
 	containerArch string,
-) {
+) error {
 	printInfo("Starting kernel build process")
 
 	user := getUsername()
 	// Set architecture flags based on container and target architecture.
 	arch := kernelbuild.ResolveArchConfig(containerArch, target)
-	validateBuildToolchain(containerID, arch)
+	if err := validateBuildToolchain(containerID, arch); err != nil {
+		return err
+	}
 
 	archFlags := ""
 	if arch.CrossCompile != "" {
@@ -320,16 +338,21 @@ func buildKernel(
 	// Clean the build directory if requested
 	if makeClean {
 		printInfo("Executing make mrproper")
-		dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make mrproper", user, archFlags))
+		if err := dockerExecStep(containerID, "make mrproper",
+			fmt.Sprintf("cd /home/%s/src && %s make mrproper", user, archFlags)); err != nil {
+			return err
+		}
 
 		// Clean stale objtool/tools binaries that may have been built on the host
 		// or in a container with a different glibc version. make mrproper doesn't
 		// clean tools/objtool/ (it has its own build system), and stale binaries
 		// cause GLIBC version mismatch errors when the container's glibc is older.
 		printInfo("Cleaning stale tools/objtool build artifacts")
-		dockerExec(containerID, fmt.Sprintf(
-			"cd /home/%s/src && find tools/ -name '*.o' -o -name '.*.cmd' -o -name '.*.d' -o -name 'fixdep' -o -name 'objtool' | xargs rm -f 2>/dev/null; true",
-			user))
+		if err := dockerExecStep(containerID, "cleaning stale tools/objtool build artifacts",
+			fmt.Sprintf("cd /home/%s/src && find tools/ -name '*.o' -o -name '.*.cmd' -o -name '.*.d' -o -name 'fixdep' -o -name 'objtool' | xargs rm -f 2>/dev/null; true",
+				user)); err != nil {
+			return err
+		}
 
 		// Configure the kernel using merge_config.sh to properly resolve dependencies
 		hasKconfigOptions := len(kconfigOptions) > 0 || len(kconfigDisable) > 0
@@ -342,7 +365,10 @@ func buildKernel(
 			// Write fragment to container
 			printInfo("Creating Kconfig fragment file")
 			printInfo(fmt.Sprintf("Fragment contents:\n%s", fragment))
-			dockerExec(containerID, fmt.Sprintf("cat > %s << 'EOF'\n%s\nEOF", fragmentPath, fragment))
+			if err := dockerExecStep(containerID, "creating Kconfig fragment file",
+				fmt.Sprintf("cat > %s << 'EOF'\n%s\nEOF", fragmentPath, fragment)); err != nil {
+				return err
+			}
 
 			// Use merge_config.sh to merge base config with fragment
 			var baseConfig string
@@ -350,7 +376,9 @@ func buildKernel(
 				configFilePath, _ := filepath.Abs(configFile)
 				printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
 				baseConfigPath := fmt.Sprintf("/home/%s/src/base.config", user)
-				dockerCp(configFilePath, containerID, baseConfigPath)
+				if err := dockerCp(configFilePath, containerID, baseConfigPath); err != nil {
+					return fmt.Errorf("copying provided config file into container failed: %w", err)
+				}
 				baseConfig = baseConfigPath
 			} else {
 				baseConfig = defconfigPath
@@ -359,7 +387,9 @@ func buildKernel(
 			printInfo("Running merge_config.sh to merge configs and resolve dependencies")
 			mergeCmd := fmt.Sprintf("cd /home/%s/src && %s ./scripts/kconfig/merge_config.sh %s %s",
 				user, archEnv, baseConfig, fragmentPath)
-			dockerExec(containerID, mergeCmd)
+			if err := dockerExecStep(containerID, "merge_config.sh", mergeCmd); err != nil {
+				return err
+			}
 
 			// Clean up temporary files
 			dockerExec(containerID, fmt.Sprintf("rm -f %s", fragmentPath))
@@ -371,12 +401,20 @@ func buildKernel(
 			if configFile != "" {
 				configFilePath, _ := filepath.Abs(configFile)
 				printInfo(fmt.Sprintf("Using provided config file: %s", configFilePath))
-				dockerCp(configFilePath, containerID, fmt.Sprintf("/home/%s/src/.config", user))
+				if err := dockerCp(configFilePath, containerID, fmt.Sprintf("/home/%s/src/.config", user)); err != nil {
+					return fmt.Errorf("copying provided config file into container failed: %w", err)
+				}
 				printInfo("Running make olddefconfig")
-				dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags))
+				if err := dockerExecStep(containerID, "make olddefconfig",
+					fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags)); err != nil {
+					return err
+				}
 			} else {
 				printInfo("Executing make defconfig")
-				dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make defconfig", user, archFlags))
+				if err := dockerExecStep(containerID, "make defconfig",
+					fmt.Sprintf("cd /home/%s/src && %s make defconfig", user, archFlags)); err != nil {
+					return err
+				}
 			}
 		}
 	} else {
@@ -387,7 +425,10 @@ func buildKernel(
 	// This silently sets any new/unresolved options to their defaults,
 	// preventing interactive prompts during the build.
 	printInfo("Running make olddefconfig to finalize .config")
-	dockerExec(containerID, fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags))
+	if err := dockerExecStep(containerID, "make olddefconfig",
+		fmt.Sprintf("cd /home/%s/src && %s make olddefconfig", user, archFlags)); err != nil {
+		return err
+	}
 
 	// Compile the kernel
 	printInfo("Starting kernel compilation")
@@ -418,10 +459,11 @@ func buildKernel(
 	} else {
 		printError(fmt.Sprintf("Kernel compilation failed (exit code: %d)", result))
 		printInfo("Tip: If error is not visible, re-run the build in the container manually:")
-		printInfo(fmt.Sprintf("  docker exec -it %s bash", containerID[:12]))
+		printInfo(fmt.Sprintf("  %s exec -it %s bash", dockerRunner.Description(), shortContainerID(containerID)))
 		printInfo(fmt.Sprintf("  cd /home/%s/src && %s make -j1 %s %s %s", user, archFlags, werrorFix, kflags, skipObjtool))
-		os.Exit(1)
+		return fmt.Errorf("kernel compilation failed (exit code: %d)", result)
 	}
+	return nil
 }
 
 // copyFiles copies multiple files to a destination directory.
@@ -585,13 +627,37 @@ func main() {
 	printInfo(fmt.Sprintf("Output files will be copied to: %s", destinationAbs))
 	os.MkdirAll(destinationAbs, 0755)
 
+	var err error
+	dockerRunner, err = kernelbuild.DetectDockerRunner()
+	if err != nil {
+		printError(fmt.Sprintf("%v", err))
+		os.Exit(1)
+	}
+	printInfo(fmt.Sprintf("Using Docker via %s (%s)", dockerRunner.Description(), dockerRunner.Mode()))
+
 	// Verify compiler exists
 	compiler = checkCompiler(compiler)
 
 	// Start build container
 	stopRunningContainers()
-	containerID := startContainer(compiler, sourcePath, destination)
-	containerArch := detectContainerArch(containerID)
+	containerID, err := startContainer(compiler, sourcePath, destination)
+	if err != nil {
+		printError(fmt.Sprintf("%v", err))
+		os.Exit(1)
+	}
+	stopContainer := func() {
+		printInfo("Stopping the container")
+		dockerStop(containerID)
+	}
+	failWithContainer := func(message string) {
+		printError(message)
+		stopContainer()
+		os.Exit(1)
+	}
+	containerArch, err := detectContainerArch(containerID)
+	if err != nil {
+		failWithContainer(fmt.Sprintf("%v", err))
+	}
 
 	// Build Kconfig options set
 	kconfigOptions := make(map[string]struct{})
@@ -638,8 +704,7 @@ func main() {
 
 	cwd, err := os.Getwd()
 	if err != nil {
-		printError(fmt.Sprintf("Failed to determine working directory: %v", err))
-		os.Exit(1)
+		failWithContainer(fmt.Sprintf("Failed to determine working directory: %v", err))
 	}
 
 	// Build Kconfig disable set
@@ -668,6 +733,7 @@ func main() {
 				answer := strings.TrimSpace(strings.ToLower(scanner.Text()))
 				if answer != "y" && answer != "yes" {
 					printInfo("Aborted by user")
+					stopContainer()
 					os.Exit(0)
 				}
 			}
@@ -698,8 +764,7 @@ func main() {
 				}
 			}
 		} else {
-			printError("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
-			os.Exit(1)
+			failWithContainer("Invalid config/config.txt format (expected CONFIG_FOO=y or CONFIG_FOO=n per line)")
 		}
 	}
 
@@ -714,7 +779,7 @@ func main() {
 	kconfigOptions["CONFIG_FRAME_POINTER"] = struct{}{}
 
 	// Build the kernel
-	buildKernel(
+	if err := buildKernel(
 		containerID,
 		kconfigOptions,
 		kconfigDisable,
@@ -722,11 +787,12 @@ func main() {
 		!noClean,
 		target,
 		containerArch,
-	)
+	); err != nil {
+		failWithContainer(fmt.Sprintf("%v", err))
+	}
 
 	// Cleanup: stop the container
-	printInfo("Stopping the container")
-	dockerStop(containerID)
+	stopContainer()
 
 	// Copy build artifacts to destination
 	printInfo("Copying output files to the destination")

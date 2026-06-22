@@ -185,22 +185,6 @@ func CurrentHostIdentity() (HostIdentity, error) {
 	}, nil
 }
 
-// UserNeedsSudo reports whether Docker should be run through sudo.
-func UserNeedsSudo() bool {
-	output, err := exec.Command("groups").Output()
-	if err != nil {
-		return true
-	}
-	return !strings.Contains(string(output), "docker")
-}
-
-func dockerCommand(useSudo bool, args ...string) *exec.Cmd {
-	if useSudo {
-		return exec.Command("sudo", append([]string{"docker"}, args...)...)
-	}
-	return exec.Command("docker", args...)
-}
-
 // EmbeddedContainerDockerfile returns the Dockerfile used by build_container.
 func EmbeddedContainerDockerfile() string {
 	return containerDockerfile
@@ -254,7 +238,7 @@ func DockerBuildArgs(cfg ContainerBuild, identity HostIdentity, contextDir strin
 }
 
 // BuildContainer runs docker build for one compiler container.
-func BuildContainer(cfg ContainerBuild, identity HostIdentity, useSudo bool) error {
+func BuildContainer(cfg ContainerBuild, identity HostIdentity, docker DockerRunner) error {
 	if cfg.Compiler == "clang" {
 		fmt.Printf(
 			"\nBuilding a container with CLANG_VERSION=%s and GCC_VERSION=%s from UBUNTU_VERSION=%s\n",
@@ -276,7 +260,7 @@ func BuildContainer(cfg ContainerBuild, identity HostIdentity, useSudo bool) err
 	}
 	defer cleanup()
 
-	cmd := dockerCommand(useSudo, DockerBuildArgs(cfg, identity, contextDir)...)
+	cmd := docker.Command(DockerBuildArgs(cfg, identity, contextDir)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

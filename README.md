@@ -41,8 +41,12 @@ Supported host/target pairs are:
 Inside the container, `ARCH` and `CROSS_COMPILE` are set for the selected
 target.
 
+Rootless Docker is detected automatically. On rootless Docker, containers run
+with the permissions needed to write the mounted source and output directories.
+
 Use `make install` to install `build_kernel`, `build_container`, and
-`run_build_container`.
+`run_build_container` to `~/.local/bin`. Override `PREFIX` if you want a
+different install root.
 
 ## Acknowledgements
 

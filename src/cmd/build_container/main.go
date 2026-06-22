@@ -20,12 +20,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	useSudo := kernelbuild.UserNeedsSudo()
-	if useSudo {
-		fmt.Println("Hey, we gonna use sudo for running docker")
-	} else {
-		fmt.Println("Hey, you are in docker group, sudo is not needed")
+	docker, err := kernelbuild.DetectDockerRunner()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
+	fmt.Printf("Using Docker via %s (%s)\n", docker.Description(), docker.Mode())
 
 	identity, err := kernelbuild.CurrentHostIdentity()
 	if err != nil {
@@ -34,7 +34,7 @@ func main() {
 	}
 
 	for _, build := range builds {
-		if err := kernelbuild.BuildContainer(build, identity, useSudo); err != nil {
+		if err := kernelbuild.BuildContainer(build, identity, docker); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: failed to build %s: %v\n", build.ImageTag(), err)
 			os.Exit(1)
 		}

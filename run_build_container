@@ -84,17 +84,33 @@ fi
 SRC="${POSITIONAL[0]}"
 OUT="${POSITIONAL[1]}"
 
-groups | grep docker > /dev/null 2>&1
-NEED_SUDO=$?
-
-if [ $NEED_SUDO -eq 1 ]
-then
-        echo "Hey, we gonna use sudo for running docker"
-        SUDO_CMD="sudo"
+DOCKER_INFO_ARGS=(info --format '{{json .SecurityOptions}}')
+DOCKER_ERR_FILE=$(mktemp)
+SUDO_DOCKER_ERR_FILE=$(mktemp)
+if DOCKER_SECURITY_OPTIONS=$(docker "${DOCKER_INFO_ARGS[@]}" 2>"$DOCKER_ERR_FILE"); then
+        DOCKER_CMD=(docker)
+elif DOCKER_SECURITY_OPTIONS=$(sudo docker "${DOCKER_INFO_ARGS[@]}" 2>"$SUDO_DOCKER_ERR_FILE"); then
+        DOCKER_CMD=(sudo docker)
 else
-        echo "Hey, you are in docker group, sudo is not needed"
-        SUDO_CMD=""
+        echo "Cannot connect to Docker with either docker or sudo docker"
+        if [ -s "$DOCKER_ERR_FILE" ]; then
+                echo "docker error:"
+                cat "$DOCKER_ERR_FILE"
+        fi
+        if [ -s "$SUDO_DOCKER_ERR_FILE" ]; then
+                echo "sudo docker error:"
+                cat "$SUDO_DOCKER_ERR_FILE"
+        fi
+        rm -f "$DOCKER_ERR_FILE" "$SUDO_DOCKER_ERR_FILE"
+        exit 1
 fi
+rm -f "$DOCKER_ERR_FILE" "$SUDO_DOCKER_ERR_FILE"
+
+DOCKER_MODE="rootful"
+if echo "$DOCKER_SECURITY_OPTIONS" | grep -q "name=rootless"; then
+        DOCKER_MODE="rootless"
+fi
+echo "Using Docker via ${DOCKER_CMD[*]} ($DOCKER_MODE)"
 
 normalize_arch() {
         case "$1" in
@@ -104,7 +120,7 @@ normalize_arch() {
         esac
 }
 
-if ! IMAGE_ARCH=$($SUDO_CMD docker image inspect --format '{{.Architecture}}' "kernel-build-container:$COMPILER" 2>/dev/null); then
+if ! IMAGE_ARCH=$("${DOCKER_CMD[@]}" image inspect --format '{{.Architecture}}' "kernel-build-container:$COMPILER" 2>/dev/null); then
         echo "Cannot inspect image \"kernel-build-container:$COMPILER\""
         exit 1
 fi
@@ -156,9 +172,9 @@ then
         echo "Found existing container.id file, cleaning it up..."
         OLD_CID=$(cat "$CIDFILE")
         # Try to stop the old container if it's still running
-        if $SUDO_CMD docker ps -q --filter "id=$OLD_CID" | grep -q .; then
+        if "${DOCKER_CMD[@]}" ps -q --filter "id=$OLD_CID" | grep -q .; then
                 echo "Stopping old container $OLD_CID..."
-                $SUDO_CMD docker stop "$OLD_CID" > /dev/null 2>&1 || true
+                "${DOCKER_CMD[@]}" stop "$OLD_CID" > /dev/null 2>&1 || true
         fi
         rm -f "$CIDFILE"
         echo "Cleanup complete"
@@ -178,23 +194,30 @@ if [ -n "$CROSS_COMPILE" ]; then
         ENV_ARGS+=(-e "CROSS_COMPILE=$CROSS_COMPILE")
 fi
 
+USER_ARGS=()
+if [ "$DOCKER_MODE" = "rootless" ]; then
+        USER_ARGS=(--user 0:0 -e "HOME=/home/$(id -nu)")
+fi
+
 # Z for setting SELinux label
 if [ $DETACHED -eq 1 ]; then
         # Detached mode: start container in background for scripting
-        CONTAINER_ID=$($SUDO_CMD docker run -d \
+        CONTAINER_ID=$("${DOCKER_CMD[@]}" run -d \
           -v "$SRC:/home/$(id -nu)/src:Z" \
           -v "$OUT:/home/$(id -nu)/out:Z" \
           "${ENV_ARGS[@]}" \
+          "${USER_ARGS[@]}" \
           -w "/home/$(id -nu)/src" \
           kernel-build-container:$COMPILER \
           sleep infinity)
         echo "$CONTAINER_ID"
 else
         # Interactive mode: start bash session
-        $SUDO_CMD docker run -it --rm \
+        "${DOCKER_CMD[@]}" run -it --rm \
           -v "$SRC:/home/$(id -nu)/src:Z" \
           -v "$OUT:/home/$(id -nu)/out:Z" \
           "${ENV_ARGS[@]}" \
+          "${USER_ARGS[@]}" \
           -w "/home/$(id -nu)/src" \
           kernel-build-container:$COMPILER \
           bash
