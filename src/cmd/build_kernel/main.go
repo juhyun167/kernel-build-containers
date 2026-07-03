@@ -575,7 +575,7 @@ func main() {
 	flag.BoolVar(&ftrace, "ftrace", false, "Enable ftrace related Kconfig options")
 	flag.BoolVar(&strip, "strip", false, "Remove CONFIG_DEBUG_INFO and CONFIG_DEBUG_INFO_DWARF4")
 	flag.StringVar(&configFile, "config-file", "", "Path to a .config file to use for compilation")
-	flag.BoolVar(&noClean, "no-clean", false, "Skip make mrproper before compilation")
+	flag.BoolVarP(&noClean, "no-clean", "n", false, "Skip make mrproper before compilation")
 	flag.StringVarP(&target, "target", "t", kernelbuild.GoArchToTarget(runtime.GOARCH), "Target architecture: x86_64 or arm64 (default: native)")
 
 	flag.Usage = func() {

@@ -46,7 +46,7 @@ var gccContainerBuilds = []ContainerBuild{
 	{Compiler: "gcc", Requested: 10, GCCVersion: "10", UbuntuVersion: "20.04"},
 	{Compiler: "gcc", Requested: 11, GCCVersion: "11", UbuntuVersion: "22.04"},
 	{Compiler: "gcc", Requested: 12, GCCVersion: "12", UbuntuVersion: "22.04"},
-	{Compiler: "gcc", Requested: 13, GCCVersion: "13", UbuntuVersion: "23.04"},
+	{Compiler: "gcc", Requested: 13, GCCVersion: "13", UbuntuVersion: "24.04"},
 	{Compiler: "gcc", Requested: 14, GCCVersion: "14", UbuntuVersion: "24.04"},
 }
 
@@ -54,7 +54,7 @@ var clangContainerBuilds = []ContainerBuild{
 	{Compiler: "clang", Requested: 12, ClangVersion: "12", GCCVersion: "11", UbuntuVersion: "22.04"},
 	{Compiler: "clang", Requested: 13, ClangVersion: "13", GCCVersion: "11", UbuntuVersion: "22.04"},
 	{Compiler: "clang", Requested: 14, ClangVersion: "14", GCCVersion: "12", UbuntuVersion: "22.04"},
-	{Compiler: "clang", Requested: 15, ClangVersion: "15", GCCVersion: "13", UbuntuVersion: "23.04"},
+	{Compiler: "clang", Requested: 15, ClangVersion: "15", GCCVersion: "13", UbuntuVersion: "24.04"},
 	{Compiler: "clang", Requested: 16, ClangVersion: "16", GCCVersion: "14", UbuntuVersion: "24.04"},
 	{Compiler: "clang", Requested: 17, ClangVersion: "17", GCCVersion: "14", UbuntuVersion: "24.04"},
 }

@@ -74,6 +74,16 @@ func TestSelectContainerBuildsSpecificClang(t *testing.T) {
 	}
 }
 
+func TestSelectContainerBuildsSpecificGCC13UsesSupportedUbuntu(t *testing.T) {
+	builds, err := kernelbuild.SelectContainerBuilds([]string{"gcc-13"})
+	if err != nil {
+		t.Fatalf("SelectContainerBuilds(gcc-13) returned error: %v", err)
+	}
+	if got, want := builds[0].UbuntuVersion, "24.04"; got != want {
+		t.Fatalf("UbuntuVersion = %q, want %q", got, want)
+	}
+}
+
 func TestSelectContainerBuildsRejectsInvalidInput(t *testing.T) {
 	tests := [][]string{
 		nil,
@@ -144,7 +154,7 @@ func TestDockerBuildArgsClang(t *testing.T) {
 		"build",
 		"--build-arg", "CLANG_VERSION=15",
 		"--build-arg", "GCC_VERSION=13",
-		"--build-arg", "UBUNTU_VERSION=23.04",
+		"--build-arg", "UBUNTU_VERSION=24.04",
 		"--build-arg", "UNAME=builder",
 		"--build-arg", "UID=1000",
 		"--build-arg", "GNAME=builders",
